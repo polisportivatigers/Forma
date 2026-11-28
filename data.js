@@ -156,7 +156,7 @@ window.F_FOODS = [
   { id: 'bresaola', n: 'Bresaola', r: 1, k: 151, p: 32, c: 0.5, f: 2.6, t: ['carne'] },
   { id: 'cotto', n: 'Prosciutto cotto sgrassato', r: 1, k: 132, p: 20, c: 1, f: 5, t: ['carne'] },
   { id: 'salmone', n: 'Salmone fresco', r: 1, k: 185, p: 18.4, c: 1, f: 12, t: ['pesce'] },
-  { id: 'merluzzo', n: 'Merluzzo o nasello', r: 1, k: 71, p: 17, c: 0, f: 0.3, t: ['pesce'] },
+  { id: 'merluzzo', n: 'Merluzzo (filetti surgelati)', r: 5, k: 71, p: 17, c: 0, f: 0.3, t: ['pesce'] },
   { id: 'tonno', n: 'Tonno al naturale (sgocciolato)', r: 4, k: 108, p: 25, c: 0, f: 1, t: ['pesce'] },
   { id: 'uova', n: 'Uova', r: 2, k: 128, p: 12.4, c: 0, f: 8.7, t: ['uova'], u: ['uovo', 55] },
   { id: 'albume', n: 'Albume d\'uovo', r: 2, k: 43, p: 10.7, c: 0.7, f: 0.2, t: ['uova'] },
@@ -248,3 +248,22 @@ window.F_MEALS = [
   { id: 'cen_libero', s: 'cen', n: 'Pasto libero (es. pizza)', libero: true, i: [['pizza', 330, 'v']] },
 ];
 window.F_SLOTS = { col: 'Colazione', spu: 'Spuntino', pra: 'Pranzo', cen: 'Cena' };
+
+/* ---------- CONFEZIONI E DURATA (per la spesa anti-spreco) ----------
+   [grammi per confezione (0 = sfuso, si compra quanto serve), giorni di durata dopo l'acquisto (999 = dispensa o surgelato), nome della confezione] */
+window.F_PACK = {
+  pollo: [400, 3, 'vaschetta da 400 g'], tacchino: [400, 3, 'vaschetta da 400 g'], manzo: [400, 2, 'vaschetta da 400 g'],
+  bresaola: [90, 5, 'vaschetta da 90 g'], cotto: [120, 4, 'vaschetta da 120 g'], salmone: [250, 2, 'confezione da 2 tranci (250 g)'],
+  merluzzo: [400, 999, 'confezione surgelata da 400 g'], tonno: [80, 999, 'scatoletta (80 g sgocciolato)'],
+  uova: [330, 21, 'confezione da 6'], albume: [250, 5, 'brick da 250 g'], greco: [170, 20, 'vasetto da 170 g'], skyr: [150, 20, 'vasetto da 150 g'],
+  fiocchi: [200, 5, 'vaschetta da 200 g'], ricotta: [250, 3, 'vaschetta da 250 g'], mozz_light: [125, 5, 'mozzarella da 125 g'],
+  parmigiano: [200, 30, 'pezzo da 200 g'], latte: [500, 10, 'brick da 500 ml'], soia_drink: [1000, 10, 'brick da 1 l'], tofu: [200, 5, 'panetto da 200 g'],
+  whey: [1000, 999, 'barattolo'], ceci: [240, 999, 'barattolo (240 g sgocciolati)'], lenticchie: [240, 999, 'barattolo (240 g sgocciolati)'], fagioli: [240, 999, 'barattolo (240 g sgocciolati)'],
+  pasta_int: [500, 999, 'pacco da 500 g'], pasta: [500, 999, 'pacco da 500 g'], riso: [1000, 999, 'pacco da 1 kg'], farro: [500, 999, 'pacco da 500 g'], quinoa: [500, 999, 'pacco da 500 g'],
+  avena: [500, 999, 'pacco da 500 g'], pane_int: [400, 999, 'pagnotta da 400 g (congela a fette quello che non usi)'], piadina: [320, 10, 'confezione da 4'], gallette: [130, 999, 'pacco da 130 g'],
+  patate: [0, 30], patate_dolci: [0, 14], banana: [0, 5], mela: [0, 20], arancia: [0, 14], kiwi: [0, 10], bosco: [300, 999, 'busta surgelata da 300 g'],
+  zucchine: [0, 5], broccoli: [0, 4], insalata: [125, 3, 'busta da 125 g'], pomodori: [0, 5], spinaci: [450, 999, 'busta surgelata da 450 g'], peperoni: [0, 7],
+  fagiolini: [450, 999, 'busta surgelata da 450 g'], carote: [0, 14], funghi: [250, 3, 'vaschetta da 250 g'], passata: [700, 999, 'bottiglia da 700 g'],
+  olio: [1000, 999, 'bottiglia da 1 l'], avocado: [150, 4, 'avocado'], mandorle: [200, 999, 'busta da 200 g'], noci: [200, 999, 'busta da 200 g'],
+  arachidi: [350, 999, 'barattolo da 350 g'], fondente: [100, 999, 'tavoletta da 100 g'], miele: [500, 999, 'barattolo da 500 g'], pizza: [0, 999],
+};

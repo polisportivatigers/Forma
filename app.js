@@ -38,7 +38,7 @@ const KEY = 'forma.v1';
 const fresh = () => ({
   v: 1, profile: null, week: F_WEEKS.mix4.d.slice(), weekPreset: 'mix4', templates: {}, sessions: [], weights: [], measures: [],
   food: {}, customFoods: [], plan: null, shop: { checked: {}, extra: [] }, water: {},
-  settings: { sound: true, voice: true, vibra: true, theme: 'auto' }, active: null,
+  settings: { sound: true, voice: true, vibra: true, theme: 'auto', trips: 1, menuRepeat: false }, active: null,
 });
 function migrate(s) { const f = fresh(); for (const k in f) if (s[k] === undefined) s[k] = f[k]; s.settings = { ...f.settings, ...s.settings }; return s; }
 function load() { try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.v === 1) return migrate(s); } catch (e) { /* dati illeggibili: si riparte */ } return fresh(); }
@@ -124,6 +124,8 @@ const slotName = (s) => (s === 'spu1' ? 'Spuntino mattina' : s === 'spu2' ? 'Spu
 function excluded() { const p = S.profile; return [...(p.excl || []), ...(p.dieta === 'veg' ? ['carne', 'pesce'] : [])]; }
 const mealOk = (m) => { const ex = excluded(); return m.i.every(([f]) => !food(f).t.some((t) => ex.includes(t))); };
 const mealsFor = (type) => F_MEALS.filter((m) => m.s === type && !m.libero && mealOk(m));
+const WHOLE = ['uova', 'greco', 'skyr', 'piadina', 'gallette'];
+const CAP = { ceci: 1.5, lenticchie: 1.5, fagioli: 1.5, fiocchi: 1.6, tofu: 1.6 }; // porzioni massime ragionevoli
 function scaleMeal(meal, share) {
   if (meal.libero) return meal.i.map(([f, g]) => [f, g]);
   const T = targets(), tg = { p: T.p * share, c: T.c * share, f: T.f * share };
@@ -142,42 +144,143 @@ function scaleMeal(meal, share) {
   if (cf > 0) { const m = clamp((target - kc(['p', 'v'])) / cf, 0.3, 1.6); k.c *= m; k.f *= m; }
   const tot = kc(['p', 'c', 'f', 'v']);
   if (tot > target * 1.06) { const m = (target - kc(['v'])) / (tot - kc(['v'])); if (m > 0) { k.p *= m; k.c *= m; k.f *= m; } }
-  return items.map((x) => {
-    let g = x.g * k[x.r];
-    const u = food(x.f).u;
-    if (x.f === 'uova') g = Math.max(1, Math.round(g / u[1])) * u[1];
-    else g = Math.max(5, Math.round(g / 5) * 5);
-    return [x.f, g];
-  });
+  // porzioni minime perché il piatto resti un piatto (niente «5 g di pasta»)
+  k.c = Math.max(k.c, 0.45); k.f = Math.max(k.f, 0.4); k.p = Math.max(k.p, 0.5);
+  const rnd = (g) => Math.max(5, Math.round(g / 5) * 5);
+  items.forEach((x) => { x.base = x.g; x.g *= k[x.r]; if (CAP[x.f]) x.g = Math.min(x.g, x.base * CAP[x.f]); if (WHOLE.includes(x.f)) { const u = food(x.f).u[1]; x.g = Math.max(1, Math.round(x.g / u)) * u; x.fix = true; } }); // pezzi interi: niente confezioni aperte
+  // compensazione finale: dopo i pezzi interi, carboidrati, grassi e proteine si regolano per tornare alle calorie del pasto
+  const MIN = { c: 0.45, f: 0.4, p: 0.5 }, MAX = { c: 3, f: 3, p: 3 }, kcalOf = () => items.reduce((a, x) => a + mac(x.f, x.g).k, 0);
+  for (const r of ['c', 'f', 'p']) {
+    const diff = kcalOf() - target; if (Math.abs(diff) < target * 0.03) break;
+    const adj = items.filter((x) => x.r === r && !x.fix), kk = adj.reduce((a, x) => a + mac(x.f, x.g).k, 0); if (!kk) continue;
+    const m = (kk - diff) / kk; adj.forEach((x) => { x.g = clamp(x.g * m, x.base * MIN[r], x.base * (CAP[x.f] || MAX[r])); });
+  }
+  return items.map((x) => [x.f, x.fix ? x.g : rnd(x.g)]);
+}
+/* Menu anti-spreco: tra tanti menu possibili sceglie quello che usa meno prodotti freschi, compra confezioni intere,
+   mette prima ciò che scade prima e rispetta le regole di salute (pesce e legumi almeno 2 volte, carne rossa massimo 2). */
+const PACK = (f) => F_PACK[f] || (food(f).id.startsWith('c_') ? [0, 999] : [0, 999]);
+const tripDays = () => (S.settings.trips === 2 ? [0, 3] : [0]);
+const tripOf = (d) => tripDays().filter((t) => t <= d).pop();
+const capOf = (type) => (type === 'pra' || type === 'cen' ? 2 : 7);
+const hasF = (m, ids) => m.i.some(([f]) => ids.includes(f));
+/* Simula la dispensa: compra confezioni intere a ogni spesa, usa prima gli avanzi ancora buoni, conta cosa resta. */
+function stockSim(days, from = 0) {
+  const td = tripDays(), trips = td.map((s, i) => ({ s, e: i + 1 < td.length ? td[i + 1] : 7 })).map((t) => ({ ...t, s0: Math.max(t.s, from) })).filter((t) => t.s0 < t.e);
+  const dem = {};
+  for (let d = from; d < 7; d++) days[d].forEach((m) => { if (MEAL[m.meal].libero) return; m.items.forEach(([f, g]) => { (dem[f] = dem[f] || Array(7).fill(0))[d] += g; }); });
+  const buys = trips.map(() => ({})); let waste = 0, wasteG = 0;
+  for (const f in dem) {
+    const [pk, sh] = PACK(f);
+    if (sh >= 30) { if (trips.length) buys[0][f] = { g: dem[f].reduce((a, b) => a + b, 0) }; continue; } // dispensa e surgelati: tutto alla prima spesa
+    const stock = [];
+    trips.forEach((t, i) => {
+      for (let d = t.s0; d < t.e; d++) {
+        let need = dem[f][d]; if (!need) continue;
+        stock.forEach((x) => { if (x.exp > d && x.g > 0 && need > 0) { const y = Math.min(x.g, need); x.g -= y; need -= y; } });
+        if (need <= 0) continue;
+        const b = buys[i][f] = buys[i][f] || { g: 0, n: 0 }; b.g += need;
+        if (pk) { const n = Math.ceil(need / pk); b.n += n; stock.push({ g: n * pk - need, exp: t.s0 + sh }); }
+      }
+    });
+    const left = stock.reduce((a, x) => a + x.g, 0);
+    if (pk && left) { const fr = left / pk; waste += (fr <= 0.35 ? fr * 0.3 : fr) * 5 * (sh <= 7 ? 1 : 0.25); if (sh <= 7) wasteG += left; } // sotto il 35% lo assorbe snapPlan
+  }
+  return { trips, buys, waste, wasteG };
+}
+function planCost(days, detail) {
+  const fresh = new Set(); let pen = 0;
+  days.forEach((day, d) => day.forEach((m) => {
+    if (MEAL[m.meal].libero) return;
+    const tr = tripOf(d);
+    m.items.forEach(([f]) => { const sh = PACK(f)[1]; if (sh < 30) { fresh.add(f); if (d - tr >= sh) pen += 2; } });
+  }));
+  const sim = stockSim(days);
+  const meals = days.flat().map((m) => MEAL[m.meal]), ex = excluded();
+  const fish = meals.filter((m) => hasF(m, ['salmone', 'merluzzo', 'tonno'])).length, leg = meals.filter((m) => hasF(m, ['ceci', 'lenticchie', 'fagioli'])).length, red = meals.filter((m) => hasF(m, ['manzo'])).length;
+  if (!ex.includes('pesce')) pen += Math.max(0, 2 - fish) * 1.5;
+  pen += Math.max(0, 2 - leg) * 1.5 + Math.max(0, red - 2) * 1.5;
+  const cost = sim.waste + fresh.size * 0.4 + pen;
+  return detail ? { cost, fresh: fresh.size, wasteG: Math.round(sim.wasteG / 10) * 10, fish, leg, red } : cost;
+}
+function daySlots(d) {
+  const T = targets(); let slots = slotsFor(S.profile.pasti || 4);
+  if (S.profile.libero && d === 5) {
+    // giorno del pasto libero: gli altri pasti si alleggeriscono (con 200 kcal di margine)
+    const lib = sum(MEAL.cen_libero.i.map(([f, g]) => mac(f, g))).k, cen = slots.find((x) => x[0] === 'cen')[1];
+    const m = clamp((T.kcal + 200 - lib) / T.kcal / (1 - cen), 0.6, 1);
+    slots = slots.map(([sl, sh]) => [sl, sl === 'cen' ? sh : r1(sh * m * 100) / 100]);
+  }
+  return slots;
 }
 function genPlan(start) {
-  const n = S.profile.pasti || 4, used = {}, days = [], T = targets();
-  for (let d = 0; d < 7; d++) {
-    const day = [], free = S.profile.libero && d === 5;
-    let slots = slotsFor(n);
-    if (free) {
-      // giorno del pasto libero: gli altri pasti si alleggeriscono (con 200 kcal di margine)
-      const lib = sum(MEAL.cen_libero.i.map(([f, g]) => mac(f, g))).k, cen = slots.find((x) => x[0] === 'cen')[1];
-      const m = clamp((T.kcal + 200 - lib) / T.kcal / (1 - cen), 0.6, 1);
-      slots = slots.map(([sl, sh]) => [sl, sl === 'cen' ? sh : r1(sh * m * 100) / 100]);
+  const cache = {}, sc = (meal, share) => cache[meal.id + share] || (cache[meal.id + share] = scaleMeal(meal, share));
+  const cands = {}; const candFor = (slot, d) => {
+    if (S.profile.libero && d === 5 && slot === 'cen') return [MEAL.cen_libero];
+    const t = slotType(slot); if (!cands[t]) { const c = mealsFor(t); cands[t] = c.length ? c : F_MEALS.filter((m) => m.s === t && !m.libero); } return cands[t];
+  };
+  const shape = [0, 1, 2, 3, 4, 5, 6].map((d) => daySlots(d));
+  const mk = (d, k, meal) => { const [slot, share] = shape[d][k]; return { slot, share, meal: meal.id, items: sc(meal, share) }; };
+  const count = (days, id) => days.reduce((a, day) => a + day.filter((m) => m.meal === id).length, 0);
+  let best = null, bestC = Infinity;
+  for (let run = 0; run < 4; run++) {
+    const days = [];
+    for (let d = 0; d < 7; d++) {
+      const day = []; days.push(day);
+      shape[d].forEach(([slot], k) => { const c = candFor(slot, d), ok = c.filter((m) => count(days, m.id) < capOf(m.s)); day.push(mk(d, k, pick(ok.length ? ok : c))); });
     }
-    for (const [slot, share] of slots) {
-      let meal;
-      if (free && slot === 'cen') meal = MEAL.cen_libero;
-      else {
-        const cand = mealsFor(slotType(slot));
-        const prev = days[d - 1] && days[d - 1].find((m) => m.slot === slot);
-        const fresh = cand.filter((m) => (used[m.id] || 0) < 2 && (!prev || prev.meal !== m.id) && !day.some((x) => x.meal === m.id));
-        meal = pick(fresh.length ? fresh : cand.length ? cand : F_MEALS.filter((m) => m.s === slotType(slot) && !m.libero));
-      }
-      used[meal.id] = (used[meal.id] || 0) + 1;
-      day.push({ slot, share, meal: meal.id, items: scaleMeal(meal, share) });
+    let cost = planCost(days);
+    for (let it = 0, temp = 2; it < 2500; it++, temp *= 0.998) {
+      const d = Math.floor(Math.random() * 7), k = Math.floor(Math.random() * shape[d].length), c = candFor(shape[d][k][0], d);
+      if (c.length < 2) continue;
+      const cur = days[d][k], nm = pick(c); if (nm.id === cur.meal || count(days, nm.id) >= capOf(nm.s)) continue;
+      days[d][k] = mk(d, k, nm);
+      const nc = planCost(days);
+      if (nc <= cost || Math.random() < Math.exp((cost - nc) / temp)) cost = nc; else days[d][k] = cur;
     }
-    days.push(day);
+    if (cost < bestC) { bestC = cost; best = days.map((day) => day.slice()); }
   }
-  return { start, days };
+  return snapPlan({ start, days: best });
 }
-function ensurePlan() { const m = monday(today()); if (!S.plan || S.plan.start !== m) { S.plan = genPlan(m); save(); } }
+/* Aggancio alle confezioni: se di una vaschetta fresca avanzerebbe poco, lo si distribuisce nei piatti che la usano;
+   se si sforerebbe di poco in una confezione in più, si riducono un po' le porzioni. */
+function snapPlan(plan) {
+  plan = { ...plan, days: plan.days.map((day) => day.map((m) => ({ ...m, items: m.items.map((x) => x.slice()) }))) };
+  const td = tripDays();
+  td.forEach((s0, i) => {
+    const e = i + 1 < td.length ? td[i + 1] : 7, uses = {};
+    for (let d = s0; d < e; d++) plan.days[d].forEach((m) => { if (MEAL[m.meal].libero) return; m.items.forEach((it) => { const [pk, sh] = PACK(it[0]); if (pk && sh <= 7 && !WHOLE.includes(it[0])) (uses[it[0]] = uses[it[0]] || []).push(it); }); });
+    for (const f in uses) {
+      const pk = PACK(f)[0], list = uses[f], T = list.reduce((a, it) => a + it[1], 0), L = Math.ceil(T / pk) * pk - T, over = T % pk;
+      const delta = L > 0 && T > pk && over <= pk * 0.4 ? -over : L > 0 && L <= pk * 0.3 ? L : 0; // prima si toglie, poi si aggiunge poco
+      if (!delta) continue;
+      let rem = delta;
+      list.forEach((it, j) => { const add = j === list.length - 1 ? rem : Math.round((delta * it[1]) / T / 5) * 5; it[1] = Math.max(5, it[1] + add); rem -= add; });
+    }
+  });
+  return plan;
+}
+// stesso menu con le grammature ricalcolate (calorie cambiate o nuova settimana)
+const rescalePlan = (plan, start) => snapPlan({ start, days: plan.days.map((day, d) => { const sh = daySlots(d); return day.map((m) => { const share = (sh.find((x) => x[0] === m.slot) || [0, m.share])[1]; return { ...m, share, items: scaleMeal(MEAL[m.meal], share) }; }); }) });
+function ensurePlan() {
+  const m = monday(today());
+  if (S.plan && S.plan.start === m) return;
+  S.plan = S.plan && S.settings.menuRepeat ? rescalePlan(S.plan, m) : genPlan(m); save();
+}
+
+/* spesa: un gruppo per ogni uscita (1 o 2 a settimana), dalla data di oggi in avanti */
+function shopTrips() {
+  const t = today(), from = S.plan.start === monday(t) ? dow(t) : 0, sim = stockSim(S.plan.days, from);
+  return sim.trips.map((tr, i) => { const days = []; for (let d = tr.s0; d < tr.e; d++) days.push(d); return { s: tr.s, days, today: tr.s0 > tr.s, need: sim.buys[i] }; });
+}
+function buyTxt(f, b) {
+  const [pk, sh, lab] = PACK(f), g = b.g;
+  if (!pk) return { buy: qtyTxt(f, g), note: '' };
+  const n = b.n || Math.ceil(g / pk), left = n * pk - g;
+  const fd = food(f), pz = (x) => (fd.u ? `${Math.round(x / fd.u[1])} ${unit(fd, Math.round(x / fd.u[1]))}` : `${f0(x)} g`);
+  const note = f === 'pane_int' ? `ne usi ${f0(g)} g · congela il resto a fette` : sh >= 30 ? `ne usi ${qtyTxt(f, g).split(' · ')[0]}` : left <= 0 ? '' : sh > 7 ? `${pz(left)} restano per la settimana dopo` : `ne avanzano ${pz(left)}`;
+  return { buy: `${n} × ${lab}`, note };
+}
 
 /* ---------- foto (IndexedDB) ---------- */
 const DB = {
@@ -507,8 +610,13 @@ function dietaDiario(d) {
 }
 function dietaPiano() {
   const T = targets(), t = today(), ti = S.plan.start === monday(t) ? dow(t) : -1;
+  const pc = planCost(S.plan.days, true);
   return `<div class="card"><p>Menu della settimana calcolato sui tuoi obiettivi: <b>${f0(T.kcal)} kcal</b> · P ${T.p} g · C ${T.c} g · G ${T.f} g. Le grammature sono a crudo.</p>
-  <div class="row"><button class="btn sm ghost" data-act="regenPlan">Rigenera la settimana</button><a class="btn sm" href="#dieta/spesa">Lista della spesa ›</a></div></div>
+  <div class="tiles in"><div class="tile"><span>Prodotti freschi</span><b>${pc.fresh}</b><small>da comprare</small></div><div class="tile"><span>Avanzi stimati</span><b>${pc.wasteG ? `~${f0(pc.wasteG)} g` : 'nessuno'}</b><small>di freschi a fine spesa</small></div>
+  <div class="tile"><span>Pesce · legumi</span><b>${pc.fish} · ${pc.leg}</b><small>volte a settimana</small></div></div>
+  <label class="muted small">Ogni settimana <select data-ch="menuRepeat">${opt(0, 'Nuovo menu anti-spreco', S.settings.menuRepeat ? 1 : 0)}${opt(1, 'Ripeti questo menu', S.settings.menuRepeat ? 1 : 0)}</select></label>
+  <p class="hint">Il menu riusa gli stessi ingredienti freschi e mette pesce e carne nei giorni subito dopo la spesa. «Cambia» sceglie il piatto che spreca meno.</p>
+  <div class="row"><button class="btn sm ghost" data-act="regenPlan">Nuovo menu</button><a class="btn sm" href="#dieta/spesa">Lista della spesa ›</a></div></div>
   ${S.plan.days.map((day, i) => {
     const d = addDays(S.plan.start, i), tot = sum(day.flatMap((m) => m.items.map(([f, g]) => mac(f, g)))), log = S.food[d] || [];
     return `<details class="card day" ${i === ti ? 'open' : ''}><summary><b>${GIORNI[i]} ${fmtShort(d)}</b><span class="muted small">${f0(tot.k)} kcal · ${f0(tot.p)} g prot.</span></summary>
@@ -519,11 +627,6 @@ function dietaPiano() {
     </details>`;
   }).join('')}`;
 }
-function shopList() {
-  const t = today(), from = S.plan.start === monday(t) && S.shopFrom !== 'all' ? dow(t) : 0, tot = {};
-  S.plan.days.slice(from).forEach((day) => day.forEach((m) => m.items.forEach(([f, g]) => { tot[f] = (tot[f] || 0) + g; })));
-  return { from, tot };
-}
 const PLUR = { uovo: 'uova', vasetto: 'vasetti', mozzarella: 'mozzarelle', piadina: 'piadine', galletta: 'gallette', banana: 'banane', mela: 'mele', arancia: 'arance', kiwi: 'kiwi', pizza: 'pizze' };
 const unit = (fd, n) => (n === 1 ? fd.u[0] : PLUR[fd.u[0]] || fd.u[0]);
 const qtyTxt = (f, g) => {
@@ -533,12 +636,19 @@ const qtyTxt = (f, g) => {
   return s;
 };
 function dietaSpesa() {
-  const { from, tot } = shopList(), ck = S.shop.checked, pre = S.plan.start;
-  const byR = {};
-  Object.entries(tot).forEach(([f, g]) => { const r = food(f).r; (byR[r] = byR[r] || []).push([f, g]); });
-  return `<div class="card"><p>Tutto quello che serve per il menu ${from ? `da <b>${GIORNI[from].toLowerCase()}</b> a domenica` : 'di <b>tutta la settimana</b>'}.</p>
-  <div class="row"><button class="btn sm ghost" data-act="shopFrom">${from ? 'Tutta la settimana' : 'Solo da oggi'}</button><button class="btn sm ghost" data-act="shopReset">Togli le spunte</button><button class="btn sm" data-act="shopShare">Condividi</button></div></div>
-  ${F_REPARTI.map((rn, ri) => byR[ri] ? `<h3 class="gh">${rn}</h3><div class="card list">${byR[ri].sort((a, b) => food(a[0]).n.localeCompare(food(b[0]).n)).map(([f, g]) => { const on = ck[`${pre}:${f}`]; return `<label class="shop ${on ? 'on' : ''}"><input type="checkbox" data-ch="shopTog" data-k="${pre}:${f}" ${on ? 'checked' : ''}><span>${esc(food(f).n)}</span><small>${qtyTxt(f, g)}</small></label>`; }).join('')}</div>` : '').join('')}
+  const trips = shopTrips(), ck = S.shop.checked, pre = S.plan.start, two = tripDays().length > 1;
+  const lbl = (tr) => (tr.today ? 'Spesa di oggi' : `Spesa di ${GIORNI[tr.s].toLowerCase()}`);
+  const per = (tr) => `per ${tr.days.length === 1 ? GIORNI[tr.days[0]].toLowerCase() : `${GG[tr.days[0]].toLowerCase()}–${GG[tr.days[tr.days.length - 1]].toLowerCase()}`}`;
+  return `<div class="card"><p>${two ? 'Due spese a settimana: i freschi durano e non si butta niente.' : 'Una spesa per tutta la settimana.'} Le quantità sono già arrotondate alle confezioni del supermercato.</p>
+  <label class="muted small">Quante volte fai la spesa <select data-ch="trips">${opt(1, '1 volta a settimana (lunedì)', S.settings.trips || 1)}${opt(2, '2 volte (lunedì e giovedì)', S.settings.trips || 1)}</select></label>
+  <div class="row"><button class="btn sm ghost" data-act="shopReset">Togli le spunte</button><button class="btn sm" data-act="shopShare">Condividi</button></div></div>
+  ${trips.map((tr, ti) => {
+    const byR = {}, pantry = []; Object.entries(tr.need).forEach(([f, b]) => { if (PACK(f)[1] >= 30 && f !== 'pane_int' && f !== 'merluzzo' && food(f).r !== 5) { pantry.push([f, b]); return; } const r = food(f).r; (byR[r] = byR[r] || []).push([f, b]); });
+    pantry.sort((a, b) => food(a[0]).n.localeCompare(food(b[0]).n));
+    return `${two || trips.length > 1 ? `<h2 class="trip">${lbl(tr)} <small>${ti === 0 && trips.length > 1 ? 'freschi ' : ''}${per(tr)}${ti === 0 && trips.length > 1 ? ' + dispensa' : ''}</small></h2>` : ''}
+    ${F_REPARTI.map((rn, ri) => byR[ri] ? `<h3 class="gh">${rn}</h3><div class="card list">${byR[ri].sort((a, b) => food(a[0]).n.localeCompare(food(b[0]).n)).map(([f, q]) => { const k = `${pre}:${tr.s}:${f}`, on = ck[k], b = buyTxt(f, q); return `<label class="shop ${on ? 'on' : ''}"><input type="checkbox" data-ch="shopTog" data-k="${k}" ${on ? 'checked' : ''}><span>${esc(food(f).n)}${b.note ? `<em>${b.note}</em>` : ''}</span><small>${esc(b.buy)}</small></label>`; }).join('')}</div>` : '').join('')}
+    ${pantry.length ? `<h3 class="gh">Controlla in dispensa</h3><p class="hint">Si conservano a lungo: compra solo quello che ti manca.</p><div class="card list">${pantry.map(([f, q]) => { const k = `${pre}:${tr.s}:${f}`, on = ck[k], [, , lab] = PACK(f); return `<label class="shop ${on ? 'on' : ''}"><input type="checkbox" data-ch="shopTog" data-k="${k}" ${on ? 'checked' : ''}><span>${esc(food(f).n)}<em>se manca: ${esc(lab || 'una confezione')}</em></span><small>servono ${qtyTxt(f, q.g)}</small></label>`; }).join('')}</div>` : ''}`;
+  }).join('') || '<div class="card"><p class="muted">La settimana è finita: lunedì arriva il nuovo menu.</p></div>'}
   <h3 class="gh">Altro da comprare</h3><div class="card list">
   ${S.shop.extra.map((x) => `<div class="shop ${x.ok ? 'on' : ''}"><input type="checkbox" data-ch="extraTog" data-id="${x.id}" ${x.ok ? 'checked' : ''} aria-label="Preso"><span>${esc(x.n)}</span><button class="ic" data-act="extraDel" data-id="${x.id}" aria-label="Rimuovi">×</button></div>`).join('')}
   <div class="row inl"><input id="extraN" placeholder="es. detersivo, caffè…" aria-label="Nuovo articolo"><button class="btn" data-act="extraAdd">Aggiungi</button></div></div>`;
@@ -844,9 +954,9 @@ const A = {
     if (!p.eta || !p.altezza) { toast('Inserisci età e altezza.'); return; }
     S.profile = p; S.plan = genPlan(monday(today())); save(); render(); toast('Profilo salvato, menu aggiornato.');
   },
-  saveKman() { const v = num($('#kman').value); S.profile.kcalMan = v && v >= 1000 ? Math.round(v) : null; if (v && v < 1000) toast('Sotto le 1.000 kcal non è sicuro: uso il calcolo automatico.'); S.plan = genPlan(monday(today())); save(); render(); },
-  resetAdj() { S.profile.adj = 0; S.plan = genPlan(monday(today())); save(); render(); },
-  applyAdj(el) { S.profile.adj = (S.profile.adj || 0) + Number(el.dataset.v); S.plan = genPlan(monday(today())); save(); render(); toast(`Calorie aggiornate: ${f0(targets().kcal)} kcal. Menu ricalcolato.`); },
+  saveKman() { const v = num($('#kman').value); S.profile.kcalMan = v && v >= 1000 ? Math.round(v) : null; if (v && v < 1000) toast('Sotto le 1.000 kcal non è sicuro: uso il calcolo automatico.'); S.plan = rescalePlan(S.plan || genPlan(monday(today())), monday(today())); save(); render(); },
+  resetAdj() { S.profile.adj = 0; S.plan = rescalePlan(S.plan || genPlan(monday(today())), monday(today())); save(); render(); },
+  applyAdj(el) { S.profile.adj = (S.profile.adj || 0) + Number(el.dataset.v); S.plan = rescalePlan(S.plan || genPlan(monday(today())), monday(today())); save(); render(); toast(`Calorie aggiornate: ${f0(targets().kcal)} kcal. Menu ricalcolato.`); },
   quickWeight() { const v = num($('#qw').value); if (!v || v < 30 || v > 300) { toast('Scrivi il peso in kg, es. 78,4'); return; } setWeight(today(), v); render(); toast('Peso salvato'); },
   addWeight() { const d = $('#wd').value, v = num($('#wk').value); if (!d || !v || v < 30 || v > 300) { toast('Controlla data e peso.'); return; } setWeight(d, v); render(); },
   delWeight(el) { if (!confirm('Eliminare questa pesata?')) return; S.weights = S.weights.filter((w) => w.d !== el.dataset.d); save(); render(); },
@@ -922,15 +1032,23 @@ const A = {
   },
   swapMeal(el) {
     const i = Number(el.dataset.day), m = S.plan.days[i].find((x) => x.slot === el.dataset.slot);
-    const cand = mealsFor(slotType(m.slot)).filter((x) => x.id !== m.meal); if (!cand.length) { toast('Nessuna alternativa con le tue esclusioni.'); return; }
-    const nm = pick(cand); m.meal = nm.id; m.items = scaleMeal(nm, m.share); save(); render();
+    const used = (id) => S.plan.days.reduce((a, day) => a + day.filter((x) => x.meal === id).length, 0);
+    const cand = mealsFor(slotType(m.slot)).filter((x) => x.id !== m.meal && used(x.id) < capOf(x.s)); if (!cand.length) { toast('Nessuna alternativa con le tue esclusioni.'); return; }
+    const old = { meal: m.meal, items: m.items };
+    const scored = cand.map((x) => { m.meal = x.id; m.items = scaleMeal(x, m.share); return [planCost(S.plan.days), x]; }).sort((a, b) => a[0] - b[0]);
+    const nm = pick(scored.slice(0, 3))[1]; Object.assign(m, old); m.meal = nm.id; S.plan = rescalePlan(S.plan, S.plan.start); save(); render();
   },
-  regenPlan() { if (!confirm('Rigenerare il menu di tutta la settimana?')) return; S.plan = genPlan(monday(today())); save(); render(); toast('Nuovo menu pronto'); },
-  shopFrom() { S.shopFrom = S.shopFrom === 'all' ? 'today' : 'all'; save(); render(); },
+  regenPlan() { if (!confirm('Creare un nuovo menu per questa settimana?')) return; S.plan = genPlan(monday(today())); save(); render(); toast('Nuovo menu pronto'); },
   shopReset() { S.shop.checked = {}; S.shop.extra.forEach((x) => { x.ok = false; }); save(); render(); },
   async shopShare() {
-    const { tot } = shopList(), lines = [];
-    F_REPARTI.forEach((rn, ri) => { const l = Object.entries(tot).filter(([f]) => food(f).r === ri && !S.shop.checked[`${S.plan.start}:${f}`]); if (l.length) { lines.push(`*${rn}*`); l.forEach(([f, g]) => lines.push(`- ${food(f).n}: ${qtyTxt(f, g)}`)); } });
+    const lines = [];
+    shopTrips().forEach((tr, ti) => {
+      if (tripDays().length > 1) lines.push(`${ti ? '\n' : ''}== ${tr.today ? 'Spesa di oggi' : `Spesa di ${GIORNI[tr.s].toLowerCase()}`} ==`);
+      const todo = Object.entries(tr.need).filter(([f]) => !S.shop.checked[`${S.plan.start}:${tr.s}:${f}`]);
+      const isPan = (f) => PACK(f)[1] >= 30 && f !== 'pane_int' && f !== 'merluzzo' && food(f).r !== 5, pan = todo.filter(([f]) => isPan(f));
+      F_REPARTI.forEach((rn, ri) => { const l = todo.filter(([f]) => food(f).r === ri && !isPan(f)); if (l.length) { lines.push(`*${rn}*`); l.forEach(([f, b]) => lines.push(`- ${food(f).n}: ${buyTxt(f, b).buy}`)); } });
+      if (pan.length) { lines.push('*Controlla in dispensa*'); pan.forEach(([f, b]) => lines.push(`- ${food(f).n}: servono ${qtyTxt(f, b.g)}`)); }
+    });
     const ex = S.shop.extra.filter((x) => !x.ok); if (ex.length) { lines.push('*Altro*'); ex.forEach((x) => lines.push(`- ${x.n}`)); }
     const text = `Lista della spesa\n\n${lines.join('\n')}`;
     try { if (navigator.share) { await navigator.share({ title: 'Lista della spesa', text }); return; } } catch (e) { if (e.name === 'AbortError') return; }
@@ -973,6 +1091,8 @@ const C = {
   weekDay(el) { S.week[Number(el.dataset.i)] = el.value || null; S.weekPreset = 'custom'; save(); render(); },
   edLuogo(el) { EDIT.luogo = el.value; },
   edMode(el) { EDIT.mode = el.value; if (el.value === 'circuit') EDIT.items.forEach((it) => { it.sets = it.sets || 3; }); Object.assign(EDIT, { work: EDIT.work || 40, restEx: EDIT.restEx ?? 20, rounds: EDIT.rounds || 3, restRound: EDIT.restRound ?? 60 }); render(); },
+  trips(el) { S.settings.trips = Number(el.value); S.plan = genPlan(monday(today())); save(); render(); toast('Menu e spesa ricalcolati'); },
+  menuRepeat(el) { S.settings.menuRepeat = el.value === '1'; save(); toast(S.settings.menuRepeat ? 'Da lunedì ritrovi questo stesso menu' : 'Ogni lunedì un menu nuovo'); },
   shopTog(el) { if (el.checked) S.shop.checked[el.dataset.k] = 1; else delete S.shop.checked[el.dataset.k]; el.closest('.shop').classList.toggle('on', el.checked); save(); },
   extraTog(el) { const x = S.shop.extra.find((y) => y.id === el.dataset.id); if (x) x.ok = el.checked; el.closest('.shop').classList.toggle('on', el.checked); save(); },
   mKey(el) { mKey = el.value; render(); },
